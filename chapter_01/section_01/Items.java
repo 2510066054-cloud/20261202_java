@@ -1,3 +1,6 @@
+package chapter_01.section_01;
+
+import java.util.ArrayList;
 public class Items { // Items というクラス（処理をまとめる入れ物）を作ります。
     public static void main(String[] args) { // main はプログラムが最初に実行する処理です。
         String[] todos = { // String[] は文字列（文字の並び）の配列（値を順番に並べたもの）です。

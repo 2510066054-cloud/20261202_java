@@ -1,3 +1,6 @@
+package chapter_01.section_01;
+
+import java.util.ArrayList;
 import java.util.List; // Java が用意している List（値を順番に並べて持つ入れ物）を使えるようにします。
 public class Main { // Main はファイル名と同じ名前のクラス（処理をまとめる入れ物）です。
     public static void main(String[] args) { // main はプログラムが最初に実行する処理です。
