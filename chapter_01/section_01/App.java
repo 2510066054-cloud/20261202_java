@@ -1,5 +1,4 @@
 package chapter_01.section_01;
-
 import java.util.ArrayList;
 import com.sun.net.httpserver.HttpServer; // Java に備わっている HttpServer（ブラウザからの接続を受ける仕組み）を使います。
 import java.net.InetSocketAddress; // 待ち受け先を指定するための部品を使います。
@@ -10,7 +9,9 @@ public class App { // App というクラス（処理をまとめる入れ物）
             String path = exchange.getRequestURI().getPath(); // アドレスからパス（/hello などの部分）を取り出します。
             String message;
             if (path.equals("/hello")) { // パスが「/hello」と同じか調べます。
-                message = "こんにちは！";
+                String query = exchange.getRequestURI().getRawQuery(); // ★追加 URL の「?」より後ろの文字を取り出します。
+                String name = query.substring(5); // ★追加 先頭の「name=」の5文字を飛ばして名前を取り出します。
+                message = "こんにちは、" + name + "さん！"; // ★変更 「+」で名前と前後の文字をつなぎ、返事を作ります。
             } else if (path.equals("/bye")) { // パスが「/bye」と同じか調べます。
                 message = "さようなら！";
             } else {
