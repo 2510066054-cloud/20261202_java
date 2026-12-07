@@ -3,6 +3,7 @@ import com.sun.net.httpserver.HttpServer; // Java に備わっている Web サ�
 import java.io.IOException; // ファイル操作で起きるエラーを扱う。
 import java.net.InetSocketAddress; // 接続を受け付ける場所を指定するために使う。
 import java.net.URLDecoder; // URL 用に変換された文字を元に戻す機能を使う。
+import java.net.URLEncoder; // カテゴリ名を URL に入れられる形に変換する。
 import java.nio.charset.StandardCharsets; // UTF-8 を指定するために使う。
 import java.nio.file.Files; // ファイルを読み書きする。
 import java.nio.file.NoSuchFileException; // 保存ファイルがない場合を判定する。
@@ -115,13 +116,14 @@ public class App { // App クラス（プログラムの処理をまとめる場
         List<Todo> todos = new ArrayList<>();
         try (Connection connection = connect();
              Statement statement = connection.createStatement();
-             ResultSet rows = statement.executeQuery("SELECT id, done, title, deadline, category, daily FROM todos ORDER BY id")) {
+             ResultSet rows = statement.executeQuery("SELECT id, done, title, deadline, category, daily, daily_date FROM todos ORDER BY id")) {
             while (rows.next()) {
                 Todo todo = new Todo(rows.getLong("id"), rows.getString("title"));
                 todo.setDone(rows.getInt("done") == 1);
                 todo.setDeadline(rows.getString("deadline"));
                 todo.setCategory(rows.getString("category"));
                 todo.setDaily(rows.getInt("daily") == 1);
+                todo.setDailyDate(rows.getString("daily_date"));
                 todos.add(todo);
             }
         }
@@ -129,13 +131,50 @@ public class App { // App クラス（プログラムの処理をまとめる場
     }
 
     private static void resetDailyTodos() throws SQLException {
-        try (Connection connection = connect();
-             PreparedStatement update = connection.prepareStatement(
-                 "UPDATE todos SET done = 0, daily_date = ? WHERE daily = 1 AND (daily_date IS NULL OR daily_date < ?)")) {
+        try (Connection connection = connect()) {
+            connection.setAutoCommit(false);
             String todayDate = LocalDate.now().toString();
-            update.setString(1, todayDate);
-            update.setString(2, todayDate);
-            update.executeUpdate();
+            try (PreparedStatement initialize = connection.prepareStatement("UPDATE todos SET daily_date = ? WHERE daily = 1 AND daily_date IS NULL");
+                 PreparedStatement insert = connection.prepareStatement("INSERT INTO todos (title, category, deadline, done, daily, daily_date) SELECT title, category, ?, 0, 1, ? FROM todos WHERE daily = 1 AND daily_date < ?");
+                 PreparedStatement delete = connection.prepareStatement("DELETE FROM todos WHERE daily = 1 AND daily_date < ?")) {
+                initialize.setString(1, todayDate);
+                initialize.executeUpdate();
+                insert.setString(1, todayDate);
+                insert.setString(2, todayDate);
+                insert.setString(3, todayDate);
+                insert.executeUpdate();
+                delete.setString(1, todayDate);
+                delete.executeUpdate();
+                connection.commit();
+            }
+        }
+    }
+
+    private static void deleteTodos(String query, boolean completedOnly) throws SQLException {
+        long id = 0;
+        if (!completedOnly) {
+            if (query == null || !query.startsWith("id=")) return;
+            try {
+                id = Long.parseLong(query.substring(3));
+            } catch (NumberFormatException e) {
+                return;
+            }
+        }
+        String condition = completedOnly ? "done = 1" : "id = ?";
+        try (Connection connection = connect()) {
+            connection.setAutoCommit(false);
+            try (PreparedStatement insert = connection.prepareStatement(
+                     "INSERT INTO todos (title, category, deadline, done, daily, daily_date) "
+                     + "SELECT title, category, date(daily_date, '+1 day'), 0, 1, date(daily_date, '+1 day') FROM todos WHERE daily = 1 AND done = 1 AND " + condition);
+                 PreparedStatement delete = connection.prepareStatement("DELETE FROM todos WHERE " + condition)) {
+                if (!completedOnly) {
+                    insert.setLong(1, id);
+                    delete.setLong(1, id);
+                }
+                insert.executeUpdate();
+                delete.executeUpdate();
+                connection.commit();
+            }
         }
     }
 
@@ -182,12 +221,12 @@ public class App { // App クラス（プログラムの処理をまとめる場
     private static String categoryOptions(String selected) {
         String html = "";
         if (selected == null || selected.isEmpty()) {
-            html += "<option value='' selected>未設定</option>";
+            html += "<label><input type='radio' name='category' value='' checked><span>未設定</span></label>";
         } else if (!List.of("仕事", "生活", "その他").contains(selected)) {
-            html += "<option value='" + escapeHtml(selected) + "' selected>" + escapeHtml(selected) + "</option>";
+            html += "<label><input type='radio' name='category' value='" + escapeHtml(selected) + "' checked><span>" + escapeHtml(selected) + "</span></label>";
         }
         for (String item : List.of("仕事", "生活", "その他")) {
-            html += "<option value='" + item + "'" + (item.equals(selected) ? " selected" : "") + ">" + item + "</option>";
+            html += "<label><input type='radio' name='category' value='" + item + "'" + (item.equals(selected) ? " checked" : "") + "><span>" + item + "</span></label>";
         }
         return html;
     }
@@ -253,7 +292,7 @@ public class App { // App クラス（プログラムの処理をまとめる場
     } // 最初に実行される処理はここまで。
 
     private static void handleRequest(HttpExchange exchange) throws IOException, SQLException {
-        resetDailyTodos(); // 日付が変わった毎日の Todo を未完了に戻す。
+        resetDailyTodos(); // 日付が変わった毎日の Todo を今日の新しい項目に更新する。
         String path = exchange.getRequestURI().getPath(); // アクセスされたパス（URL の /hello などの部分）を取り出す。
         String method = exchange.getRequestMethod(); // 開く操作（GET）か送信する操作（POST）かを取り出す。
         String message;
@@ -318,15 +357,13 @@ public class App { // App クラス（プログラムの処理をまとめる場
             exchange.close();
             return;
         } else if (path.equals("/delete-completed") && method.equals("POST")) {
-            try (Connection connection = connect(); Statement statement = connection.createStatement()) {
-                statement.executeUpdate("DELETE FROM todos WHERE done = 1");
-            }
+            deleteTodos(null, true);
             exchange.getResponseHeaders().set("Location", "/");
             exchange.sendResponseHeaders(303, -1);
             exchange.close();
             return;
         } else if (path.equals("/delete") && method.equals("GET")) { // ★追加 「削除」リンクを開いたときの処理。
-            changeTodo("DELETE FROM todos WHERE id = ?", exchange.getRequestURI().getQuery()); // SQLite から指定した Todo を削除する。
+            deleteTodos(exchange.getRequestURI().getQuery(), false); // 完了済みの毎日タスクは翌日分を作ってから削除する。
             exchange.getResponseHeaders().set("Location", "/"); // ★追加 ブラウザに戻り先を伝える。
             exchange.sendResponseHeaders(303, -1); // ★追加 303（戻り先を開き直す指示）を返す。
             exchange.close(); // ★追加 返事の送信を終える。
@@ -334,33 +371,33 @@ public class App { // App クラス（プログラムの処理をまとめる場
         } else if (path.equals("/")) { // 最初のページに入力フォームと一覧を表示する。
             String html = "<!doctype html><html lang='ja'><head>";
             html += "<meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-            html += "<title>わたしのTodo</title>";
+            html += "<title>My Todo</title>";
             html += "<style>";
-            html += "* { box-sizing: border-box; } body { max-width: 760px; margin: 0 auto; padding: 48px 24px 80px; font-family: -apple-system, BlinkMacSystemFont, 'Hiragino Kaku Gothic ProN', sans-serif; color: #493a30; background: #f6f2eb; line-height: 1.6; }";
-            html += "h1 { font-size: 2rem; letter-spacing: .02em; margin: 0 0 24px; } form { margin: 0; } input, select, button { font: inherit; }";
-            html += "input, select { color: inherit; background: #fffdf9; border: 1px solid #d9ccbd; border-radius: 9px; padding: 10px 12px; min-width: 0; } button, summary { cursor: pointer; font: inherit; } button { border: 1px solid #d7c7b4; border-radius: 9px; padding: 10px 14px; background: #fffaf2; color: #594333; } button:hover, summary:hover { background: #f1e5d5; } :focus-visible { outline: 3px solid #a56f42; outline-offset: 2px; }";
-            html += ".add { display: flex; flex-wrap: wrap; gap: 10px; padding: 18px; background: #eee4d6; border-radius: 14px; } .add > input { flex: 1; min-width: 180px; } .add label, .edit label { display: flex; align-items: center; gap: 8px; font-size: .9rem; } .add button { background: #79553a; color: white; border-color: #79553a; font-weight: 600; } .add button:hover { background: #64442f; }";
-            html += ".progress { margin: 24px 0; color: #725e50; font-size: .95rem; } progress { display: block; width: 100%; height: 8px; margin-top: 8px; accent-color: #a77c59; }";
-            html += ".filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 24px 0 16px; } .filters label { display: flex; align-items: center; gap: 8px; font-size: .9rem; }";
-            html += "ul { list-style: none; padding: 0; margin: 0; } li { background: #fffdf9; border: 1px solid #eadfd1; border-radius: 14px; padding: 18px; margin: 10px 0; box-shadow: 0 3px 12px rgba(91, 68, 49, .05); overflow-wrap: anywhere; } .todo-title { font-weight: 600; font-size: 1.05rem; } .done .todo-title { color: #988a7d; }";
-            html += ".meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; min-height: 28px; } .badge { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: #f3e9db; color: #725945; font-size: .85rem; } .badge-icon { font-size: 1rem; }";
-            html += ".sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }";
-            html += ".actions { display: grid; grid-template-columns: 132px 88px 72px; gap: 8px; align-items: start; margin-top: 14px; } .actions button, .actions summary, .delete { display: block; width: 100%; min-height: 44px; text-align: center; } summary { cursor: pointer; border: 1px solid #d7c7b4; border-radius: 9px; padding: 9px 14px; background: #fffaf2; list-style: none; } summary::-webkit-details-marker { display: none; } .delete { border: 1px solid #d7c7b4; border-radius: 9px; padding: 9px 10px; background: #fffaf2; color: #79553a; text-decoration: none; } .delete:hover { background: #f1e5d5; } .edit { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; } .edit > input { flex: 1; min-width: 100px; }";
-            html += ".card-row { display: flex; align-items: flex-start; gap: 12px; } .card-content { flex: 1; min-width: 0; } .todo-title { display: block; font-size: 1.1rem; } .done .todo-title { text-decoration: line-through; } .check { width: 28px; height: 28px; min-height: 28px; margin: 1px 0 0; padding: 0; border: 2px solid #a98b72; border-radius: 50%; background: transparent; color: #fff; line-height: 24px; font-weight: bold; } .done .check { background: #8b745e; border-color: #8b745e; } .actions { display: flex; gap: 8px; margin: 0; } .actions button, .actions .delete { width: auto; min-height: 38px; padding: 6px 12px; font-size: .9rem; } .badge.work { background: #e5edf1; color: #425e70; } .badge.life { background: #e7eee4; color: #4e6950; } .badge.urgent { background: #f5dfd2; color: #824530; } .badge.urgent.done-date { background: #f3e9db; color: #725945; }";
-            html += "li.overdue { background: #fff0ed; border-color: #dca397; } .overdue-label { color: #9a3b30; font-weight: 600; font-size: .85rem; }";
-            html += ".today { margin: 32px 0; padding: 20px; border-radius: 14px; background: #eee4d6; } .today h2 { margin: 0 0 12px; font-size: 1.2rem; } .today p { margin: 0; color: #725e50; } .today li { display: flex; align-items: center; gap: 12px; padding: 12px; margin: 8px 0; }";
-            html += "@media (max-width: 520px) { body { padding: 28px 16px 60px; } h1 { font-size: 1.6rem; } .add, .edit { flex-direction: column; } .add label, .edit label { flex-wrap: wrap; } .add button { width: 100%; } .filters label { flex: 1 1 180px; } .filters select { flex: 1; } .card-row { flex-wrap: wrap; } .card-content { flex: 1 1 calc(100% - 40px); } .actions { margin-left: 40px; } }";
+            html += "* { box-sizing: border-box; } body { max-width: 740px; margin: 0 auto; padding: 42px 24px 80px; background: #fff; color: #20272d; font-family: -apple-system, BlinkMacSystemFont, \"Hiragino Kaku Gothic ProN\", sans-serif; line-height: 1.55; }";
+            html += "h1 { font-size: clamp(2rem, 6vw, 2.55rem); letter-spacing: -.04em; margin: 0 0 26px; } h2 { font-size: 1.2rem; margin: 0 0 14px; } form { margin: 0; } button, input, select { font: inherit; }";
+            html += "input:not([type=radio]):not([type=checkbox]), select { min-width: 0; min-height: 44px; padding: 10px 12px; color: #20272d; background: white; border: 1px solid #d8dfe0; border-radius: 10px; } button, .delete { min-height: 44px; padding: 9px 14px; border: 1px solid #d8dfe0; border-radius: 10px; background: white; color: #36454b; cursor: pointer; } button:hover, .delete:hover { background: #f0f6f5; } :focus-visible { outline: 3px solid #3b817a; outline-offset: 2px; }";
+            html += ".add { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; padding: 20px; border-radius: 16px; background: #f5f8f7; } .add > input { flex: 1 1 100%; } .add label, .edit label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: .9rem; } .add button { margin-left: auto; background: #276b64; color: white; border-color: #276b64; font-weight: 600; } .add button:hover { background: #205a54; }";
+            html += ".progress { margin: 26px 0; color: #68777b; font-size: .9rem; } progress { display: block; width: 100%; height: 7px; margin-top: 8px; accent-color: #38877e; }";
+            html += ".today { margin: 32px 0; padding: 20px; border-radius: 16px; background: #f1f7f6; } .today h2 { color: #275c57; } .today p { margin: 0; color: #647873; } .today li { display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin: 8px 0; }";
+            html += ".filters { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 20px 0; } .filters > label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: #58696d; font-size: .9rem; } .filters input[type=search] { width: 100%; } .filters > label:first-child { flex: 1 1 100%; }";
+            html += ".filter-panel { margin: 16px 0 20px; } .filter-panel > summary { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 9px 14px; border: 1px solid #d8dfe0; border-radius: 10px; color: #276b64; background: #fff; cursor: pointer; list-style: none; } .filter-panel > summary::-webkit-details-marker { display: none; } .filter-panel > summary::before { content: '⌕'; font-size: 1.25rem; line-height: 1; } .filter-panel > summary::after { content: '＋'; margin-left: 4px; } .filter-panel[open] > summary::after { content: '−'; } .filter-active { color: #68777b; font-size: .85rem; }";
+            html += ".category-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border: 0; padding: 0; margin: 0; min-width: 0; } .category-buttons legend { padding: 0 0 6px; color: #58696d; font-size: .9rem; } .category-buttons label { position: relative; cursor: pointer; } .category-buttons input { position: absolute; opacity: 0; width: 1px; height: 1px; } .category-buttons span { display: block; min-height: 40px; padding: 8px 14px; border: 1px solid #d8dfe0; border-radius: 999px; background: #fff; color: #536366; } .category-buttons input:checked + span { color: #fff; background: #276b64; border-color: #276b64; } .category-buttons input:focus-visible + span { outline: 3px solid #3b817a; outline-offset: 2px; }";
+            html += "ul { list-style: none; padding: 0; margin: 0; } li { background: #fff; border: 1px solid #e3e9e8; border-radius: 14px; padding: 16px; margin: 9px 0; box-shadow: 0 2px 9px rgba(27, 60, 56, .04); overflow-wrap: anywhere; } li.overdue { background: #fff3f1; border-color: #e1aaa0; } .overdue-label { color: #a14437; font-weight: 600; font-size: .85rem; }";
+            html += ".card-row { display: flex; align-items: flex-start; gap: 8px; } .card-content { flex: 1; min-width: 0; padding-top: 8px; } .todo-title { display: block; font-weight: 600; font-size: 1.05rem; } .done .todo-title { color: #899593; text-decoration: line-through; } .check { width: 44px; min-width: 44px; height: 44px; padding: 0; border: 0; background: transparent; color: #fff; position: relative; } .check::before { content: \"\"; position: absolute; inset: 9px; border: 2px solid #9baea9; border-radius: 50%; } .done .check::before { background: #38877e; border-color: #38877e; } .check span { position: relative; z-index: 1; }";
+            html += ".meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; } .badge { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; background: #f0f2f1; color: #5c6d69; font-size: .82rem; } .badge.work { background: #e8f0f6; color: #42647b; } .badge.life { background: #e8f3ed; color: #426a51; } .badge.urgent { background: #f9e9e2; color: #8a4836; } .badge-icon { font-size: .95rem; } .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }";
+            html += ".actions { display: flex; gap: 6px; flex-shrink: 0; } .actions button, .delete { padding: 8px 11px; font-size: .9rem; } .delete { display: inline-flex; align-items: center; text-decoration: none; } .edit { display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0 0 52px; } .edit > input { flex: 1 1 100%; }";
+            html += "@media (max-width: 520px) { body { padding: 28px 16px 64px; } input:not([type=radio]):not([type=checkbox]), select { font-size: 16px; } .add { padding: 16px; } .add > label { flex: 1 1 100%; } .add button { width: 100%; } .filters > label { flex: 1 1 45%; } .filters > label:first-child, .filters .category-buttons { flex: 1 1 100%; } .card-row { flex-wrap: wrap; } .card-content { flex: 1 1 calc(100% - 52px); } .actions { margin-left: 52px; } .edit { margin-left: 0; } .edit > label { flex: 1 1 100%; } }";
             html += "</style></head><body>";
-            html += "<h1>わたしのTodo</h1>";
+            html += "<h1>My Todo</h1>";
             html += "<form class='add' method='post' action='/add'>"; // 入力を「/add」に送るフォームを始める。
-            html += "<input name='todo' aria-label='やること'><label>カテゴリ <select name='category'>" + categoryOptions("その他") + "</select></label><label>締め切り <input type='date' name='deadline'></label><label><input type='checkbox' name='daily' value='1'> 毎日繰り返す</label><button>追加</button></form>";
+            html += "<input name='todo' aria-label='やること'><fieldset class='category-buttons'><legend>カテゴリ</legend>" + categoryOptions("生活") + "</fieldset><label>締め切り <input type='date' name='deadline'></label><label><input type='checkbox' name='daily' value='1'> 毎日繰り返す</label><button>追加</button></form>";
             List<Todo> todos = listTodos(); // 表示する Todo を SQLite から取得する。
             long completed = todos.stream().filter(Todo::isDone).count();
             html += "<div class='progress'>" + todos.size() + "件中" + completed + "件 完了<progress max='" + Math.max(1, todos.size()) + "' value='" + completed + "' aria-label='Todoの完了状況'></progress></div>";
             List<Todo> todayTodos = new ArrayList<>();
             String todayDate = LocalDate.now().toString();
             for (Todo todo : todos) {
-                if (!todo.isDone() && (todo.isDaily() || todayDate.equals(todo.getDeadline()))) {
+                if (!todo.isDone() && ((todo.isDaily() && (todo.getDailyDate() == null || todo.getDailyDate().compareTo(todayDate) <= 0)) || todayDate.equals(todo.getDeadline()))) {
                     todayTodos.add(todo);
                 }
             }
@@ -379,28 +416,37 @@ public class App { // App クラス（プログラムの処理をまとめる場
             String sort = parameter(exchange.getRequestURI().getRawQuery(), "sort");
             String keyword = parameter(exchange.getRequestURI().getRawQuery(), "keyword");
             String category = parameter(exchange.getRequestURI().getRawQuery(), "category");
-            boolean deadlineOnly = parameter(exchange.getRequestURI().getRawQuery(), "deadlineOnly").equals("1");
+            String deadlineFilter = parameter(exchange.getRequestURI().getRawQuery(), "deadlineFilter");
+            if (deadlineFilter.isEmpty() && parameter(exchange.getRequestURI().getRawQuery(), "deadlineOnly").equals("1")) {
+                deadlineFilter = "yes"; // 以前の「締め切りあり」の指定も受け付ける。
+            }
+            html += "<h2>すべてのTodo</h2>";
+            boolean filtersActive = !keyword.isEmpty() || !category.isEmpty() || filter.equals("open") || filter.equals("done") || deadlineFilter.equals("yes") || deadlineFilter.equals("no") || sort.equals("name") || sort.equals("deadline");
+            html += "<details class='filter-panel'" + (filtersActive ? " open" : "") + "><summary>検索・絞り込み" + (filtersActive ? " <span class='filter-active'>条件を適用中</span>" : "") + "</summary>";
             html += "<form class='filters' method='get' action='/'>";
             html += "<label>検索 <input type='search' name='keyword' value='" + escapeHtml(keyword) + "' placeholder='キーワード'></label>";
-            html += "<label>カテゴリ <select name='category'><option value=''>すべて</option>";
+            html += "<fieldset class='category-buttons'><legend>カテゴリ</legend><label><input type='radio' name='category' value=''" + (category.isEmpty() ? " checked" : "") + "><span>すべて</span></label>";
             java.util.Set<String> categories = new java.util.LinkedHashSet<>(List.of("仕事", "生活", "その他"));
             for (Todo todo : todos) {
                 if (todo.getCategory() != null && !todo.getCategory().isEmpty()) categories.add(todo.getCategory());
             }
             for (String item : categories) {
-                html += "<option value='" + escapeHtml(item) + "'" + (category.equals(item) ? " selected" : "") + ">" + escapeHtml(item) + "</option>";
+                html += "<label><input type='radio' name='category' value='" + escapeHtml(item) + "'" + (category.equals(item) ? " checked" : "") + "><span>" + escapeHtml(item) + "</span></label>";
             }
-            html += "</select></label>";
+            html += "</fieldset>";
             html += "<label>表示 <select name='filter'>";
             html += "<option value='all'" + (filter.equals("all") || filter.isEmpty() ? " selected" : "") + ">全部</option>";
             html += "<option value='open'" + (filter.equals("open") ? " selected" : "") + ">未完了だけ</option>";
             html += "<option value='done'" + (filter.equals("done") ? " selected" : "") + ">完了だけ</option></select></label>";
-            html += "<label><input type='checkbox' name='deadlineOnly' value='1'" + (deadlineOnly ? " checked" : "") + ">締め切りあり</label>";
+            html += "<label>締め切り <select name='deadlineFilter'>";
+            html += "<option value=''" + (deadlineFilter.isEmpty() ? " selected" : "") + ">すべて</option>";
+            html += "<option value='yes'" + (deadlineFilter.equals("yes") ? " selected" : "") + ">締め切りあり</option>";
+            html += "<option value='no'" + (deadlineFilter.equals("no") ? " selected" : "") + ">締め切りなし</option></select></label>";
             html += "<label>並び順 <select name='sort'>";
             html += "<option value='new'" + (!sort.equals("name") && !sort.equals("deadline") ? " selected" : "") + ">新しい順</option>";
             html += "<option value='name'" + (sort.equals("name") ? " selected" : "") + ">名前順</option>";
             html += "<option value='deadline'" + (sort.equals("deadline") ? " selected" : "") + ">締め切り順</option></select></label>";
-            html += "<button>表示する</button></form>";
+            html += "<button>表示する</button>" + (filtersActive ? "<a href='/'>条件をクリア</a>" : "") + "</form></details>";
             if (completed > 0) {
                 html += "<form method='post' action='/delete-completed'><button>完了済みを一括削除</button></form>";
             }
@@ -420,7 +466,9 @@ public class App { // App クラス（プログラムの処理をまとめる場
                 if ((filter.equals("open") && todo.isDone()) || (filter.equals("done") && !todo.isDone())) continue;
                 if (!todo.getTitle().toLowerCase(Locale.ROOT).contains(keyword.toLowerCase(Locale.ROOT))) continue;
                 if (!category.isEmpty() && !category.equals(todo.getCategory())) continue;
-                if (deadlineOnly && (todo.getDeadline() == null || todo.getDeadline().isEmpty())) continue;
+                boolean hasDeadline = todo.getDeadline() != null && !todo.getDeadline().isEmpty();
+                if (deadlineFilter.equals("yes") && !hasDeadline) continue;
+                if (deadlineFilter.equals("no") && hasDeadline) continue;
                 visible.add(todo);
             }
             if (visible.isEmpty()) {
@@ -441,12 +489,17 @@ public class App { // App クラス（プログラムの処理をまとめる場
                         }
                     }
                     html += "<li" + (todo.isDone() ? " class='done'" : overdue ? " class='overdue'" : "") + "><div class='card-row'>";
-                    html += "<form method='get' action='/done'><input type='hidden' name='id' value='" + todo.getId() + "'><button class='check' aria-label='" + (todo.isDone() ? "未完了に戻す: " : "完了にする: ") + escapeHtml(todo.getTitle()) + "' title='" + (todo.isDone() ? "未完了に戻す" : "完了にする") + "'>" + (todo.isDone() ? "✓" : "") + "</button></form>";
+                    html += "<form method='get' action='/done'><input type='hidden' name='id' value='" + todo.getId() + "'><button class='check' aria-label='" + (todo.isDone() ? "未完了に戻す: " : "完了にする: ") + escapeHtml(todo.getTitle()) + "' title='" + (todo.isDone() ? "未完了に戻す" : "完了にする") + "'>" + (todo.isDone() ? "<span>✓</span>" : "") + "</button></form>";
                     html += "<div class='card-content'><span class='todo-title'>" + escapeHtml(todo.getTitle()) + "</span><div class='meta'>";
                     if (todo.isDaily()) html += "<span class='badge'>↻ 毎日</span>";
                     if (todo.getCategory() != null && !todo.getCategory().isEmpty()) {
                         String color = todo.getCategory().equals("仕事") ? " work" : todo.getCategory().equals("生活") ? " life" : "";
-                        html += "<span class='badge" + color + "'><span class='badge-icon' aria-hidden='true'>🏷</span><span class='sr-only'>カテゴリ: </span>" + escapeHtml(todo.getCategory()) + "</span>";
+                        String categoryLink = "/?category=" + URLEncoder.encode(todo.getCategory(), StandardCharsets.UTF_8)
+                            + "&keyword=" + URLEncoder.encode(keyword, StandardCharsets.UTF_8)
+                            + "&filter=" + URLEncoder.encode(filter, StandardCharsets.UTF_8)
+                            + "&sort=" + URLEncoder.encode(sort, StandardCharsets.UTF_8)
+                            + "&deadlineFilter=" + URLEncoder.encode(deadlineFilter, StandardCharsets.UTF_8);
+                        html += "<a class='badge" + color + "' href='" + escapeHtml(categoryLink) + "' aria-label='カテゴリ「" + escapeHtml(todo.getCategory()) + "」で絞り込む'><span class='badge-icon' aria-hidden='true'>🏷</span>" + escapeHtml(todo.getCategory()) + "</a>";
                     }
                     if (todo.getDeadline() != null && !todo.getDeadline().isEmpty()) {
                         html += "<span class='badge" + (urgent ? " urgent" : "") + "'><span class='badge-icon' aria-hidden='true'>📅</span><span class='sr-only'>締め切り: </span>" + escapeHtml(todo.getDeadline()) + "</span>";
@@ -455,11 +508,16 @@ public class App { // App クラス（プログラムの処理をまとめる場
                     html += "</div></div><div class='actions'>";
                     html += "<button type='button' aria-expanded='false' aria-controls='edit-" + todo.getId() + "' onclick=\"const form=document.getElementById(this.getAttribute('aria-controls')); form.hidden=!form.hidden; this.setAttribute('aria-expanded', !form.hidden);\">変更</button>";
                     html += "<a class='delete' href='/delete?id=" + todo.getId() + "'>削除</a></div></div>";
-                    html += "<div id='edit-" + todo.getId() + "' hidden><form class='edit' method='post' action='/edit?id=" + todo.getId() + "'><input name='title' aria-label='やることの名前' value='" + escapeHtml(todo.getTitle()) + "' required><label>カテゴリ <select name='category'>" + categoryOptions(todo.getCategory()) + "</select></label><label>締め切り <input type='date' name='deadline' value='" + escapeHtml(todo.getDeadline() == null ? "" : todo.getDeadline()) + "'></label><input type='hidden' name='daily_present' value='1'><label><input type='checkbox' name='daily' value='1'" + (todo.isDaily() ? " checked" : "") + "> 毎日繰り返す</label><button>保存</button></form></div></li>";
+                    html += "<div id='edit-" + todo.getId() + "' hidden><form class='edit' method='post' action='/edit?id=" + todo.getId() + "'><input name='title' aria-label='やることの名前' value='" + escapeHtml(todo.getTitle()) + "' required><fieldset class='category-buttons'><legend>カテゴリ</legend>" + categoryOptions(todo.getCategory()) + "</fieldset><label>締め切り <input type='date' name='deadline' value='" + escapeHtml(todo.getDeadline() == null ? "" : todo.getDeadline()) + "'></label><input type='hidden' name='daily_present' value='1'><label><input type='checkbox' name='daily' value='1'" + (todo.isDaily() ? " checked" : "") + "> 毎日繰り返す</label><button>保存</button></form></div></li>";
                 } // 一覧を順に読む処理はここまで。
                 html += "</ul>"; // 箇条書きを閉じる。
             }
-            html += "</body></html>";
+            html += "<script>";
+            html += "try { const saved = sessionStorage.getItem('todoScrollY'); if (saved !== null) { sessionStorage.removeItem('todoScrollY'); window.scrollTo(0, Number(saved)); } } catch (e) {}";
+            html += "function rememberPosition() { try { sessionStorage.setItem('todoScrollY', String(window.scrollY)); } catch (e) {} }";
+            html += "document.addEventListener('submit', rememberPosition);";
+            html += "document.addEventListener('click', function(event) { const link = event.target.closest('a'); if (link && link.origin === location.origin && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && link.target !== '_blank') rememberPosition(); });";
+            html += "</script></body></html>";
             message = html; // 入力フォームと箇条書きを返す内容にする。
             exchange.getResponseHeaders().set("Content-Type", "text/html; charset=UTF-8"); // ブラウザに UTF-8 の HTML として表示するように伝える。
         } else { // ★変更 「/add」への送信と「/」以外はここで受ける。
@@ -479,6 +537,7 @@ class Todo { // ★変更 1 件分の Todo の情報をまとめる。
     private String deadline; // 締め切り日。未設定の場合は null。
     private String category; // カテゴリ。未設定の場合は null。
     private boolean daily; // 毎日繰り返すかどうか。
+    private String dailyDate; // 毎日の Todo が対象とする日付。
 
     Todo(long id, String title) { // Todo を作るときに番号と内容を受け取る。
         this.id = id; // ★変更 受け取った番号を保存する。
@@ -520,6 +579,14 @@ class Todo { // ★変更 1 件分の Todo の情報をまとめる。
 
     void setDaily(boolean daily) {
         this.daily = daily;
+    }
+
+    String getDailyDate() {
+        return dailyDate;
+    }
+
+    void setDailyDate(String dailyDate) {
+        this.dailyDate = dailyDate;
     }
 
     void setDone(boolean done) { // ★変更 新しい完了状態を受け取る。
